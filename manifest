@@ -1,0 +1,20 @@
+{
+"id": "roche-update-radar",
+  "name": "Roche 更新追踪",
+  "version": "1.0.0",
+  "description": "追踪指定 Roche 网页应用的公开前端资源变化，并提供手动 AI 解读。",
+  "author": "GoldFuchs & Claude",
+  "entry": "https://raw.githubusercontent.com/goldfuchs0921-ui/roche-update-radar/main/plugin.js",
+  "hash": "",
+  "permissions": [
+     "persona:read",
+    "character:read",
+    "conversation:read",
+    "memory:read",
+    "ai:chat",
+    "voice:tts",
+    "storage",
+    "ui",
+    "chat:write"
+  ]
+}
