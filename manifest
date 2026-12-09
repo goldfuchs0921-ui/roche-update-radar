@@ -1,20 +1,14 @@
 {
-"id": "roche-update-radar",
+  "id": "roche-update-radar",
   "name": "Roche 更新雷达",
   "version": "1.0.0",
-  "description": "追踪指定 Roche 网页应用的公开前端资源变化，并提供手动 AI 解读。",
+  "description": "记录 Roche 网站前端更新，查看新增和删除的文字、接口权限及 CSS 变量，并支持 AI 解读更新内容。",
   "author": "GoldFuchs & Claude",
-  "entry": "https://raw.githubusercontent.com/goldfuchs0921-ui/roche-update-radar/main/plugin.js",
+  "entry": "https://raw.githubusercontent.com/用户名/仓库名/main/update-radar.js",
   "hash": "",
   "permissions": [
-     "persona:read",
-    "character:read",
-    "conversation:read",
-    "memory:read",
-    "ai:chat",
-    "voice:tts",
     "storage",
     "ui",
-    "chat:write"
+    "ai:chat"
   ]
 }
