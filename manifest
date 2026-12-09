@@ -1,6 +1,6 @@
 {
 "id": "roche-update-radar",
-  "name": "Roche 更新追踪",
+  "name": "Roche 更新雷达",
   "version": "1.0.0",
   "description": "追踪指定 Roche 网页应用的公开前端资源变化，并提供手动 AI 解读。",
   "author": "GoldFuchs & Claude",
