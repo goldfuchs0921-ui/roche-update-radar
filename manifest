@@ -1,7 +1,7 @@
 {
   "id": "roche-update-radar",
   "name": "Roche 更新雷达",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "记录 Roche 网站前端更新，查看新增和删除的文字、接口权限及 CSS 变量，并支持 AI 解读更新内容。",
   "author": "GoldFuchs & Claude",
   "entry": "https://raw.githubusercontent.com/goldfuchs0921-ui/roche-update-radar/main/update-radar.js",
