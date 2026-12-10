@@ -9,7 +9,7 @@
   var DROP_IF_NO_USAGE = true;
   var SITE = "https://melodic-alpaca-208571.netlify.app/";
   var DB_NAME = "roche-plugin-update-radar";
-  var MAX_FILES = 250, MAX_ITEMS = 30000, MAX_RECORDS = 60, SHOW = 60, AI_CHARS = 24000;
+  var MAX_FILES = 250, MAX_ITEMS = 30000, MAX_RECORDS = 60, SHOW = 60, AI_CHARS = 80000;
   var CAT = { text: "界面文字", api: "权限与接口", css: "CSS 变量" };
   var PROV = {
     openai: { n: "OpenAI", s: "CHAT/COMPLETIONS", ep: "https://api.openai.com/v1" },
