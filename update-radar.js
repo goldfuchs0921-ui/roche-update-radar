@@ -1,10 +1,10 @@
-/* Roche 更新雷达 v1.1.0 — GoldFuchs & Claude
+/* Roche 更新雷达 v1.1.1 — GoldFuchs & Claude
  * 每次打开时读取 Roche 网站的前端文件，提取可读文字，和上一版对比并记录。
  * 不会自动调用 AI；只有在记录页点「让 AI 解读」时才调用一次。
  * 网站地址变了只改 SITE 这一行。 */
 (function () {
   "use strict";
-  var VER = "1.1.0";
+  var VER = "1.1.1";
   // 自定义 API 不返回 token 数时：true = 当作空回（不保存、不计费）；false = 按字数估算并标注「估算」
   var DROP_IF_NO_USAGE = true;
   var SITE = "https://melodic-alpaca-208571.netlify.app/";
