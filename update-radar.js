@@ -1,10 +1,12 @@
-/* Roche 更新雷达 v1.0.0 — GoldFuchs & Claude
+/* Roche 更新雷达 v1.1.0 — GoldFuchs & Claude
  * 每次打开时读取 Roche 网站的前端文件，提取可读文字，和上一版对比并记录。
  * 不会自动调用 AI；只有在记录页点「让 AI 解读」时才调用一次。
  * 网站地址变了只改 SITE 这一行。 */
 (function () {
   "use strict";
-  var VER = "1.0.0";
+  var VER = "1.1.0";
+  // 自定义 API 不返回 token 数时：true = 当作空回（不保存、不计费）；false = 按字数估算并标注「估算」
+  var DROP_IF_NO_USAGE = true;
   var SITE = "https://melodic-alpaca-208571.netlify.app/";
   var DB_NAME = "roche-plugin-update-radar";
   var MAX_FILES = 250, MAX_ITEMS = 30000, MAX_RECORDS = 60, SHOW = 60, AI_CHARS = 24000;
@@ -14,7 +16,7 @@
     claude: { n: "Claude", s: "MESSAGES", ep: "https://api.anthropic.com/v1" },
     gemini: { n: "Gemini", s: "GENERATE CONTENT", ep: "https://generativelanguage.googleapis.com/v1beta" }
   };
-  var DEF = { useRoche: true, provider: "openai", model: "", endpoint: "", keys: "", temperature: 0.8, stream: true };
+  var DEF = { useRoche: true, provider: "openai", model: "", endpoint: "", keys: "", temperature: 0.8, stream: true, keepLatest: true, price: { mode: "call", cur: "¥", call: "", pin: "", pout: "" } };
 
   var SYS = [
     "你在帮一位 Roche（一个 AI 角色聊天网页应用）的玩家理解网站更新。玩家不是开发者。",
@@ -44,6 +46,7 @@
   var HASHED = /[-.](?=[A-Za-z0-9_]*\d)[A-Za-z0-9_]{6,}(?=\.(?:m?js|css)$)/;
   function isHashed(u) { return HASHED.test(lastSeg(u)); }
   function normName(n) { return n.replace(HASHED, ""); }
+  function fmtSize(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
   function errMsg(t) { try { var j = JSON.parse(t); return (j.error && (j.error.message || j.error)) || j.message || t; } catch (e) { return t; } }
 
   // ---------- 插件自己的数据库（只操作这个库） ----------
@@ -181,28 +184,50 @@
   }
 
   // ---------- Build 时间 ----------
-  var B_LIT = /Build[:：]?\s*["'`]?\s*(\d{4}[\/-]\d{1,2}[\/-]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?)/;
-  var ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z/g;
+  var B_LIT = /build[:：]?\s*["'`]?\s*(\d{4}[\/-]\d{1,2}[\/-]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?)/i;
+  var ISO = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:?\d{2})?/g;
   var MS = /\b1[78]\d{11}\b/g;
+  var SEC = /\b1[78]\d{8}\b/g;
+  var KEYV = /(?:build[_-]?(?:time|date|at|stamp|ts)|built[_-]?at|__build[_a-z]*__|version[_-]?time)["']?\s*[:=]\s*["'`]?([^"'`,;}\s][^"'`,;}]{4,40})/gi;
   function okTs(t) { return t > Date.UTC(2024, 0, 1) && t < Date.now() + 86400000; }
-  function tsIn(s) {
+  function tsIn(s, withSec) {
     var best = 0, m, c = 0, t;
     ISO.lastIndex = 0;
-    while ((m = ISO.exec(s)) && ++c < 3000) { t = Date.parse(m[0]); if (okTs(t) && t > best) best = t; }
+    while ((m = ISO.exec(s)) && ++c < 3000) { t = Date.parse(m[0].replace(" ", "T")); if (okTs(t) && t > best) best = t; }
     MS.lastIndex = 0; c = 0;
     while ((m = MS.exec(s)) && ++c < 3000) { t = +m[0]; if (okTs(t) && t > best) best = t; }
+    if (withSec) {
+      SEC.lastIndex = 0; c = 0;
+      while ((m = SEC.exec(s)) && ++c < 3000) { t = +m[0] * 1000; if (okTs(t) && t > best) best = t; }
+    }
     return best;
   }
   function findBuild(src) {
-    var m = src.match(B_LIT);
+    var m = src.match(B_LIT), k = 0;
     if (m) return { v: m[1].replace(/-/g, "/").replace("T", " "), rank: 3 };
-    var re = /Build/g, k = 0;
-    while ((m = re.exec(src)) && ++k < 60) {
-      var t = tsIn(src.slice(Math.max(0, m.index - 300), m.index + 300));
+    KEYV.lastIndex = 0;
+    while ((m = KEYV.exec(src)) && ++k < 80) {
+      var t0 = tsIn(m[1], true);
+      if (t0) return { v: fullTime(t0), ts: t0, rank: 3 };
+    }
+    var re = /build/gi;
+    k = 0;
+    while ((m = re.exec(src)) && ++k < 200) {
+      var t = tsIn(src.slice(Math.max(0, m.index - 300), m.index + 300), true);
       if (t) return { v: fullTime(t), ts: t, rank: 2 };
     }
-    var g = tsIn(src);
+    var g = tsIn(src, false);
     return g ? { v: fullTime(g), ts: g, rank: 1 } : null;
+  }
+  // 诊断用：把代码里「Build」出现的位置（附近带日期或长数字的）列出来
+  function diagScan(src, name, out) {
+    var re = /build/gi, m, k = 0, shown = 0;
+    while ((m = re.exec(src)) && ++k < 400 && out.length < 80) {
+      var w = src.slice(Math.max(0, m.index - 70), m.index + 90).replace(/\s+/g, " ");
+      if (/\d{8,}|\d{4}[\/-]\d{1,2}[\/-]\d{1,2}|build\s*[:：]/i.test(w) && ++shown <= 6) out.push(name + "：" + w);
+    }
+    var t = tsIn(src, false);
+    if (t && out.length < 90) out.push(name + "：（全文里最新的时间）" + fullTime(t));
   }
 
   // ---------- 采集 ----------
@@ -213,18 +238,26 @@
     try {
       var r = await fetch(url + (url.indexOf("?") < 0 ? "?" : "&") + "_radar=" + Date.now(), { cache: "no-store", signal: ctl.signal });
       var text = await r.text();
-      return { ok: r.ok, status: r.status, type: r.headers.get("content-type") || "", lm: r.headers.get("last-modified"), text: text };
+      return { ok: r.ok, status: r.status, type: r.headers.get("content-type") || "", lm: r.headers.get("last-modified"), etag: r.headers.get("etag"), date: r.headers.get("date"), text: text };
     } finally { clearTimeout(to); if (sig) sig.removeEventListener("abort", onAbort); }
   }
 
-  async function collect(base, prog, sig) {
+  async function collect(base, prog, sig, opts) {
+    opts = opts || {};
+    if (opts.diag) base = null;
     var snap = { at: Date.now(), files: {}, fails: [], reused: 0 };
     var idx = await getText(SITE, sig);
     if (!idx.ok) throw new Error("读取网站首页失败（" + idx.status + "）");
     var doc = new DOMParser().parseFromString(idx.text, "text/html");
     var queue = htmlRefs(doc), seen = new Set(queue), items = [];
     extractHTML(doc, items);
-    snap.files[SITE] = { name: "index.html", hash: await sha(idx.text), size: idx.text.length, refs: queue.slice(), items: finish(items), build: findBuild(idx.text) };
+    var ih = await sha(idx.text);
+    snap.ver = ih.slice(0, 6);
+    snap.files[SITE] = { name: "index.html", hash: ih, size: idx.text.length, refs: queue.slice(), items: finish(items), build: findBuild(idx.text) };
+    if (opts.diag) {
+      opts.diag.push("首页响应头：last-modified=" + (idx.lm || "无") + "；etag=" + (idx.etag || "无") + "；date=" + (idx.date || "无"));
+      diagScan(idx.text, "index.html", opts.diag);
+    }
     var i = 0, active = 0, done = 0;
     function push(u) { if (!seen.has(u) && seen.size < MAX_FILES) { seen.add(u); queue.push(u); } }
     async function handle(u) {
@@ -238,6 +271,7 @@
       if (css) extractCSS(r.text, its); else extractJS(r.text, its);
       var refs = css ? [] : findRefs(r.text, u);
       snap.files[u] = { name: baseName(u), hash: await sha(r.text), size: r.text.length, refs: refs, items: finish(its), build: css ? null : findBuild(r.text) };
+      if (opts.diag && !css) diagScan(r.text, baseName(u), opts.diag);
       refs.forEach(push);
       await sleep(0);
     }
@@ -262,9 +296,24 @@
       if (!b) return;
       if (!best || b.rank > best.rank || (b.rank === 1 && best.rank === 1 && b.ts > best.ts)) best = b;
     });
+    // 代码里没找到，再试几个常见的版本信息文件
+    if (!best) {
+      var extras = ["version.json", "build.json", "build-info.json", "buildinfo.json", "version.txt", "build.txt"];
+      for (var ei = 0; ei < extras.length && !best; ei++) {
+        try {
+          var er = await getText(new URL(extras[ei], SITE).href, sig);
+          if (er.ok && !/text\/html/i.test(er.type)) {
+            var eb = findBuild(er.text) || (function () { var tt = tsIn(er.text, true); return tt ? { v: fullTime(tt), ts: tt, rank: 2 } : null; })();
+            if (eb) best = eb;
+            if (opts.diag) opts.diag.push(extras[ei] + "：" + cut(flat(er.text), 160));
+          }
+        } catch (e) {}
+      }
+    }
     if (!best && idx.lm) { var t = Date.parse(idx.lm); if (t) best = { v: fullTime(t), ts: t, rank: 0 }; }
     snap.build = best ? best.v : "";
     snap.buildRank = best ? best.rank : -1;
+    if (opts.diag) opts.diag.push("共读取 " + Object.keys(snap.files).length + " 个文件" + (snap.fails.length ? "，其中 " + snap.fails.length + " 个没读到" : ""));
     return snap;
   }
 
@@ -297,21 +346,72 @@
     Object.keys(fb).forEach(function (k) { if (!fa[k]) files.added.push(fb[k].name); else if (fa[k].hash !== fb[k].hash) files.changed.push(fb[k].name); });
     Object.keys(fa).forEach(function (k) { if (!fb[k]) files.removed.push(fa[k].name); });
     var fileMoved = files.added.length || files.removed.length || files.changed.length;
-    var kind = added.length || removed.length ? "change" : (fileMoved || base.build !== snap.build) ? "repack" : "same";
-    return { kind: kind, added: added, removed: removed, files: files, total: b.size };
+    var kind, upgrade = false;
+    if (added.length || removed.length) kind = "change";
+    else if (fileMoved) kind = "repack";
+    else if (base.build !== snap.build) { if (!base.build) { kind = "same"; upgrade = true; } else kind = "repack"; }
+    else { kind = "same"; if (!base.ver && snap.ver) upgrade = true; }
+    return { kind: kind, added: added, removed: removed, files: files, total: b.size, upgrade: upgrade };
   }
 
   // ---------- 状态 ----------
   var S = null;
   function toast(m) { try { S.roche.ui.toast(m); } catch (e) { console.log(m); } }
   async function confirmBox(t, m) { try { return !!(await S.roche.ui.confirm({ title: t, message: m })); } catch (e) { return window.confirm(m); } }
+  function mergeSet(saved) {
+    var s = Object.assign({}, DEF, saved || {});
+    s.price = Object.assign({}, DEF.price, (saved && saved.price) || {});
+    return s;
+  }
   function saveSet() {
     clearTimeout(S.saveT);
     var r = S.roche, v = Object.assign({}, S.set);
     S.saveT = setTimeout(function () { try { r.storage.set("settings", v); } catch (e) {} }, 300);
   }
+  function num(x) { return parseFloat(String(x == null ? "" : x).replace(/,/g, "")) || 0; }
+  function priceNow() {
+    var p = S.set.price || {};
+    return { mode: p.mode === "token" ? "token" : "call", cur: String(p.cur || "").trim() || "¥", call: num(p.call), pin: num(p.pin), pout: num(p.pout) };
+  }
+  function calcCost(rate, tin, tout) { return rate.mode === "call" ? rate.call : ((tin || 0) * rate.pin + (tout || 0) * rate.pout) / 1e6; }
+  function estTok(s) {
+    s = String(s || "");
+    var c = (s.match(/[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/g) || []).length;
+    return Math.ceil(c * 1.3 + (s.length - c) / 4);
+  }
+  function money(cur, v) { v = +v || 0; return (cur || "") + (v === 0 ? "0.00" : v >= 1 ? v.toFixed(2) : v.toFixed(4)); }
+  function nfmt(n) { return String(Math.round(n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+  function secs(ms) { return ms == null ? "—" : (ms / 1000).toFixed(1) + " 秒"; }
+  function rateText(r) {
+    if (!r) return "未记录";
+    return r.mode === "call" ? "按次 " + money(r.cur, r.call) + " / 次" : "按量 输入 " + money(r.cur, r.pin) + " / 百万，输出 " + money(r.cur, r.pout) + " / 百万";
+  }
+  function buildLabel(x) { return x.build ? "Build " + x.build : x.ver ? "版本 " + x.ver : "未读到 Build 时间"; }
+  function totals() {
+    var by = {}, tin = 0, tout = 0, est = false;
+    S.ailog.forEach(function (l) { by[l.cur] = (by[l.cur] || 0) + (l.cost || 0); tin += l.tin || 0; tout += l.tout || 0; if (l.est) est = true; });
+    return { by: by, n: S.ailog.length, tin: tin, tout: tout, est: est };
+  }
+  function costText(by) {
+    var ks = Object.keys(by);
+    return ks.length ? ks.map(function (k) { return money(k, by[k]); }).join(" + ") : money(priceNow().cur, 0);
+  }
+
   function summary(r) {
-    return { id: r.id, at: r.at, build: r.build, kind: r.kind, na: r.added.length, nr: r.removed.length, nf: r.files.added.length + r.files.removed.length + r.files.changed.length, unread: !!r.unread, ai: (r.ai || []).length };
+    var n = S.notes[r.id];
+    return {
+      id: r.id, at: r.at, build: r.build, ver: r.ver || "", kind: r.kind, na: r.added.length, nr: r.removed.length,
+      nf: r.files.added.length + r.files.removed.length + r.files.changed.length, unread: !!r.unread,
+      ai: S.ailog.filter(function (l) { return l.rid === r.id; }).length, note: n ? n.text : ""
+    };
+  }
+  function saveLog() { return DB.set("ailog", S.ailog); }
+  function saveNotes() { return DB.set("notes", S.notes); }
+  async function refreshIndexMeta() {
+    var cnt = {};
+    S.ailog.forEach(function (l) { cnt[l.rid] = (cnt[l.rid] || 0) + 1; });
+    S.index = (S.index || []).map(function (x) { x.ai = cnt[x.id] || 0; x.note = S.notes[x.id] ? S.notes[x.id].text : ""; return x; });
+    await DB.set("index", S.index);
   }
   async function saveRecord(rec) {
     var index = (await DB.get("index")) || [];
@@ -320,7 +420,7 @@
     var drop = index.splice(MAX_RECORDS);
     for (var i = 0; i < drop.length; i++) await DB.del("rec:" + drop[i].id);
     await DB.set("index", index);
-    return index;
+    S.index = index;
   }
   async function updateIndex(rec) {
     var index = (await DB.get("index")) || [];
@@ -344,18 +444,20 @@
         await DB.set("meta", meta); S.meta = meta;
         return;
       }
-      meta.build = snap.build; meta.buildRank = snap.buildRank;
+      meta.build = snap.build; meta.buildRank = snap.buildRank; meta.ver = snap.ver;
       if (!base) {
         var total = itemMap(snap).size;
-        var rec0 = { id: snap.at, at: snap.at, build: snap.build, kind: "baseline", stats: { texts: total, files: Object.keys(snap.files).length }, added: [], removed: [], files: { added: [], removed: [], changed: [] }, ai: [] };
+        var rec0 = { id: snap.at, at: snap.at, build: snap.build, ver: snap.ver, kind: "baseline", stats: { texts: total, files: Object.keys(snap.files).length }, added: [], removed: [], files: { added: [], removed: [], changed: [] } };
         await saveRecord(rec0);
         await DB.set("baseline", snap);
         meta.lastNote = "已建立基准快照";
       } else {
         var d = compare(base, snap);
-        if (d.kind === "same") meta.lastNote = "没有新变化";
-        else {
-          var rec = { id: snap.at, at: snap.at, build: snap.build, prevBuild: base.build || "", kind: d.kind, stats: { texts: d.total, files: Object.keys(snap.files).length }, added: d.added, removed: d.removed, files: d.files, ai: [], unread: d.kind === "change" };
+        if (d.kind === "same") {
+          if (d.upgrade) await DB.set("baseline", snap);
+          meta.lastNote = "没有新变化";
+        } else {
+          var rec = { id: snap.at, at: snap.at, build: snap.build, ver: snap.ver, prevBuild: base.build || "", prevVer: base.ver || "", kind: d.kind, stats: { texts: d.total, files: Object.keys(snap.files).length }, added: d.added, removed: d.removed, files: d.files, unread: d.kind === "change" };
           await saveRecord(rec);
           await DB.set("baseline", snap);
           meta.lastNote = d.kind === "change" ? "发现新变化" : "重新打包，无可见变化";
@@ -393,6 +495,7 @@
       return { url: ep + "/models/" + encodeURIComponent(s.model) + (stream ? ":streamGenerateContent?alt=sse&key=" : ":generateContent?key=") + encodeURIComponent(key), headers: { "Content-Type": "application/json" }, body: gb };
     }
     var ob = { model: s.model, messages: messages, temperature: s.temperature, stream: stream };
+    if (stream) ob.stream_options = { include_usage: true };
     if (maxTokens) ob.max_tokens = maxTokens;
     return { url: ep + "/chat/completions", headers: { "Content-Type": "application/json", Authorization: "Bearer " + key }, body: ob };
   }
@@ -410,13 +513,32 @@
     var v = (ch.message && ch.message.content) || (ch.delta && ch.delta.content) || ch.text || "";
     return Array.isArray(v) ? v.map(function (x) { return x.text || ""; }).join("") : String(v);
   }
-  function sseLine(ln, p) {
+  // 从返回内容里取 token 用量（各家字段不同）
+  function grabUsage(p, j, u) {
+    var a;
+    if (!u || !j) return;
+    if (p === "claude") {
+      a = j.usage || (j.message && j.message.usage);
+      if (a) { if (a.input_tokens != null) u.tin = a.input_tokens; if (a.output_tokens != null) u.tout = a.output_tokens; }
+    } else if (p === "gemini") {
+      a = j.usageMetadata;
+      if (a && a.promptTokenCount != null) {
+        u.tin = a.promptTokenCount;
+        u.tout = a.totalTokenCount != null ? a.totalTokenCount - a.promptTokenCount : (a.candidatesTokenCount || 0);
+      }
+    } else {
+      a = j.usage;
+      if (a) { if (a.prompt_tokens != null) u.tin = a.prompt_tokens; if (a.completion_tokens != null) u.tout = a.completion_tokens; }
+    }
+  }
+  function sseLine(ln, p, u) {
     ln = ln.trim();
     if (ln.indexOf("data:") !== 0) return "";
     var d = ln.slice(5).trim();
     if (!d || d === "[DONE]") return "";
     try {
       var j = JSON.parse(d);
+      grabUsage(p, j, u);
       if (p === "claude") return j.type === "content_block_delta" && j.delta ? j.delta.text || "" : "";
       return pickText(p, j);
     } catch (e) { return ""; }
@@ -432,10 +554,11 @@
         if (raw.length < 4000) raw += chunk;
         var lines = buf.split(/\r?\n/);
         buf = lines.pop();
-        for (var i = 0; i < lines.length; i++) full += sseLine(lines[i], p);
+        for (var i = 0; i < lines.length; i++) full += sseLine(lines[i], p, o.usage);
+        if (!o.ttft && full) o.ttft = performance.now() - o.t0;
         if (o.onDelta) o.onDelta(full);
       }
-      full += sseLine(buf, p);
+      full += sseLine(buf, p, o.usage);
     } catch (e) {
       var er = new Error("流式读取中断：" + e.message);
       er.partial = !!full;
@@ -447,13 +570,17 @@
   }
   async function callOnce(s, key, messages, o) {
     var q = buildReq(s, key, messages, !!s.stream, o.maxTokens), res;
-    if (o.capture) { o.capture.preview = previewOf(q, key); o.capture.status = 0; o.capture.raw = ""; }
-    try { res = await fetch(q.url, { method: "POST", headers: q.headers, body: JSON.stringify(q.body) }); }
-    catch (e) { throw new Error("请求没有发出去：可能是网络不通，或这个接口不允许网页直接调用（跨域限制）"); }
-    if (o.capture) o.capture.status = res.status;
-    if (!res.ok) {
+    for (var attempt = 0; ; attempt++) {
+      o.usage = {}; o.ttft = null; o.t0 = performance.now();
+      if (o.capture) { o.capture.preview = previewOf(q, key); o.capture.status = 0; o.capture.raw = ""; }
+      try { res = await fetch(q.url, { method: "POST", headers: q.headers, body: JSON.stringify(q.body) }); }
+      catch (e) { throw new Error("请求没有发出去：可能是网络不通，或这个接口不允许网页直接调用（跨域限制）"); }
+      if (o.capture) o.capture.status = res.status;
+      if (res.ok) break;
       var et = "";
       try { et = await res.text(); } catch (e) {}
+      // 个别接口不认 stream_options：去掉再试一次
+      if (attempt === 0 && res.status === 400 && q.body.stream_options && /stream_options|include_usage/i.test(et)) { delete q.body.stream_options; continue; }
       if (o.capture) o.capture.raw = et.slice(0, 4000);
       throw new Error("HTTP " + res.status + "：" + cut(errMsg(et), 200));
     }
@@ -462,21 +589,29 @@
     var raw = await res.text();
     if (o.capture) o.capture.raw = raw.slice(0, 4000);
     var text;
-    if (/^\s*data:/m.test(raw) && !/^\s*[{[]/.test(raw)) text = raw.split(/\r?\n/).map(function (l) { return sseLine(l, s.provider); }).join("");
-    else { try { text = pickText(s.provider, JSON.parse(raw)); } catch (e) { throw new Error("返回内容无法解析"); } }
+    if (/^\s*data:/m.test(raw) && !/^\s*[{[]/.test(raw)) text = raw.split(/\r?\n/).map(function (l) { return sseLine(l, s.provider, o.usage); }).join("");
+    else {
+      try { var jj = JSON.parse(raw); grabUsage(s.provider, jj, o.usage); text = pickText(s.provider, jj); }
+      catch (e) { throw new Error("返回内容无法解析"); }
+    }
     if (o.onDelta) o.onDelta(text);
     return text;
   }
   async function aiCall(messages, o) {
     o = o || {};
-    var s = S.set;
+    var s = S.set, t0 = performance.now();
     if (s.useRoche) {
       if (o.capture) o.capture.preview = JSON.stringify({ 方式: "roche.ai.chat（使用 Roche 主 AI 设置）", messages: messages }, null, 2);
       var r = await S.roche.ai.chat({ messages: messages });
-      var text = typeof r === "string" ? r : (r && (r.text || r.content)) || "";
+      var text = String(typeof r === "string" ? r : (r && (r.text || r.content)) || "");
       if (o.capture) { o.capture.status = "—"; o.capture.raw = typeof r === "string" ? r : cut(JSON.stringify(r, null, 2), 4000); }
       if (o.onDelta) o.onDelta(text);
-      return { text: String(text), via: "Roche 主 AI" };
+      var u = r && typeof r === "object" ? r.usage : null;
+      var tin = u ? (u.prompt_tokens != null ? u.prompt_tokens : u.input_tokens) : null;
+      var tout = u ? (u.completion_tokens != null ? u.completion_tokens : u.output_tokens) : null;
+      var est = tin == null || tout == null;
+      if (est) { tin = estTok(messages.map(function (m) { return m.content; }).join("\n")); tout = estTok(text); }
+      return { text: text, via: "Roche 主 AI", tin: tin, tout: tout, est: est, ttft: null, dur: performance.now() - t0 };
     }
     var keys = splitKeys(s.keys);
     if (!keys.length) throw new Error("没有填写 API 密钥");
@@ -486,7 +621,8 @@
       try {
         var t = await callOnce(s, keys[i], messages, o);
         if (o.capture) o.capture.keyNo = i + 1;
-        return { text: t, via: PROV[s.provider].n + " " + s.model };
+        var uu = o.usage || {};
+        return { text: t, via: PROV[s.provider].n + " " + s.model, tin: uu.tin, tout: uu.tout, noUsage: uu.tin == null && uu.tout == null, est: false, ttft: o.ttft, dur: performance.now() - t0 };
       } catch (e) { last = e; if (e.partial) break; }
     }
     throw last;
@@ -525,7 +661,7 @@
   }
 
   function diffText(r, limit) {
-    var L = ["上一版 Build：" + (r.prevBuild || "未知"), "这一版 Build：" + (r.build || "未知"), ""];
+    var L = ["上一版：" + buildLabel({ build: r.prevBuild, ver: r.prevVer }), "这一版：" + buildLabel(r), ""];
     [["added", "新增", "+ "], ["removed", "删除", "- "]].forEach(function (kk) {
       ["text", "api", "css"].forEach(function (c) {
         var g = (r[kk[0]] || []).filter(function (x) { return x.c === c; });
@@ -565,10 +701,22 @@
           if (el) el.innerHTML = aiFmt(t || "正在等待回复…");
         }
       });
-      if (!String(res.text).trim()) throw new Error("AI 没有返回内容");
-      r.ai = [{ at: Date.now(), via: res.via, text: res.text, cut: d.cut }].concat(r.ai || []).slice(0, 5);
-      await DB.set("rec:" + r.id, r);
-      await updateIndex(r);
+      if (!String(res.text).trim()) throw new Error("AI 没有返回内容，按空回处理，不计费");
+      var tin = res.tin, tout = res.tout, est = !!res.est;
+      if (res.noUsage) {
+        if (DROP_IF_NO_USAGE) throw new Error("接口没有返回 token 数，按空回处理：不保存、不计费。可以试试在设置里关掉流式响应");
+        tin = estTok(SYS + d.s); tout = estTok(res.text); est = true;
+      }
+      var rate = priceNow(), id = String(Date.now()) + Math.floor(100 + Math.random() * 900);
+      var log = { id: id, rid: r.id, build: r.build, ver: r.ver || "", at: Date.now(), via: res.via, dur: res.dur, ttft: res.ttft, tin: tin, tout: tout, est: est, cur: rate.cur, rate: rate, cost: calcCost(rate, tin, tout), cut: d.cut };
+      var tx = { input: d.s, system: SYS, output: res.text };
+      await DB.set("aitext:" + id, tx);
+      S.ailog.unshift(log);
+      await saveLog();
+      await refreshIndexMeta();
+      S.recLast = { log: log, text: tx };
+      S.oldTexts = null;
+      toast("本次花费 " + money(log.cur, log.cost) + (est ? "（估算）" : ""));
     } catch (e) { toast("AI 调用失败：" + ((e && e.message) || e)); }
     S.aiBusy = false; S.aiLive = "";
     if (S.alive) render();
@@ -576,17 +724,38 @@
 
   async function runTest() {
     var info = {}, t0 = Date.now(), m = openModal("连接测试", '<p class="ur-tip">正在发送请求…</p>');
-    var ok = true, text = "", err = "";
-    try { text = (await aiCall([{ role: "user", content: "这是一条连接测试，请只回复：OK" }], { maxTokens: 32, capture: info })).text; }
+    var ok = true, res = null, err = "";
+    try { res = await aiCall([{ role: "user", content: "这是一条连接测试，请只回复：OK" }], { maxTokens: 32, capture: info }); }
     catch (e) { ok = false; err = (e && e.message) || String(e); }
     if (!S.alive || S.modal !== m) return;
     var sec = (Date.now() - t0) / 1000;
     var h = '<div class="ur-sec">结果</div><p class="' + (ok ? "ur-ok" : "ur-bad") + '">' + (ok ? "连接成功" : "连接失败：" + esc(err)) + "</p>";
     h += '<p class="ur-tip">状态 ' + esc(info.status == null ? "—" : info.status) + "，用时 " + sec.toFixed(1) + " 秒" + (info.keyNo ? "，用的是第 " + info.keyNo + " 个密钥" : "") + "</p>";
-    if (ok) h += '<div class="ur-sec">回复内容</div><pre>' + esc(text || "（空）") + "</pre>";
+    if (ok) {
+      h += '<p class="ur-tip">' + (res.noUsage ? "接口没有返回 token 数（AI 解读时这种情况会按空回处理，不保存、不计费）" : "输入 " + nfmt(res.tin) + " / 输出 " + nfmt(res.tout) + " tokens" + (res.est ? "（估算）" : "") + (res.ttft != null ? "，首字 " + secs(res.ttft) : "")) + "</p>";
+      h += '<div class="ur-sec">回复内容</div><pre>' + esc(res.text || "（空）") + "</pre>";
+    }
     if (info.preview) h += '<div class="ur-sec">请求预览</div><pre>' + esc(info.preview) + "</pre>";
     if (info.raw) h += '<div class="ur-sec">原始响应</div><pre>' + esc(info.raw) + "</pre>";
     m.querySelector(".ur-sh-bd").innerHTML = h;
+  }
+
+  async function runDiag() {
+    if (S.diagBusy) return;
+    S.diagBusy = true;
+    var m = openModal("诊断 Build", '<p class="ur-tip" id="ur-dp">正在读取网站，大约要十几秒…</p>');
+    var out = [], ctl = new AbortController();
+    S.diagCtl = ctl;
+    try {
+      var snap = await collect(null, function (d, t) { var el = S.alive && S.root.querySelector("#ur-dp"); if (el) el.textContent = "正在读取文件 " + d + " / " + t; }, ctl.signal, { diag: out });
+      if (!S.alive || S.modal !== m) return;
+      var lv = ["服务器上的文件时间", "推测", "在 Build 附近读到", "直接读到"];
+      var head = "识别结果：" + (snap.build ? "Build " + snap.build + "（" + lv[snap.buildRank] + "）" : "没识别出来") + "\n版本指纹：" + snap.ver;
+      S.diagText = head + "\n\n" + (out.length ? out.join("\n") : "代码里没找到带日期或长数字的 Build 位置");
+      m.querySelector(".ur-sh-bd").innerHTML = '<p class="ur-tip">把下面整段复制发给我就行。</p><pre>' + esc(S.diagText) + '</pre><button class="ur-btn wide" data-a="copydiag">复制诊断结果</button>';
+    } catch (e) {
+      if (S.alive && S.modal === m) m.querySelector(".ur-sh-bd").innerHTML = '<p class="ur-bad">诊断失败：' + esc((e && e.message) || e) + "</p>";
+    } finally { S.diagBusy = false; }
   }
 
   // ---------- 界面 ----------
@@ -596,6 +765,7 @@
     x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
     eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
     down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
+    chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>',
     ref: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></svg>'
   };
   function header(title, left, right) {
@@ -611,16 +781,23 @@
   }
   function buildNote(m) {
     if (!m.lastCheck) return "";
+    if (!m.build && m.ver) return '<div class="ur-note">没读到 Build 时间，暂用网站首页指纹当版本标签（网站更新后它会变）。可以在设置里点「诊断 Build」。</div>';
     if (m.buildRank === 1) return '<div class="ur-note">代码里没找到明确的 Build 标记，这个时间是推测的</div>';
     if (m.buildRank === 0) return '<div class="ur-note">没读到 Build 时间，这是服务器上的文件时间</div>';
     if (!m.build) return '<div class="ur-note">没读到 Build 时间</div>';
     return "";
   }
+  function entryRow(act, title, sub) {
+    return '<button class="ur-row" data-a="' + act + '"><div class="ur-rm"><b>' + esc(title) + "</b><small>" + esc(sub) + '</small></div><span class="ur-ch">' + IC.chev + "</span></button>";
+  }
   function homeHtml() {
-    var m = S.meta || {};
+    var m = S.meta || {}, t = totals();
+    var big = m.build ? "Build " + m.build : m.ver ? "版本 " + m.ver : "—";
     var h = header("更新雷达", "close", { a: "settings", l: "设置", i: IC.gear }) + '<div class="ur-body">';
-    h += '<section class="ur-hero"><div class="ur-k">Roche 当前版本</div><div class="ur-build">' + (m.build ? "Build " + esc(m.build) : "—") + "</div>" + buildNote(m) +
+    h += '<section class="ur-hero"><div class="ur-k">Roche 当前版本</div><div class="ur-build">' + esc(big) + "</div>" + buildNote(m) +
       '<div class="ur-st"><span class="ur-status">' + esc(statusText()) + '</span><button class="ur-btn" data-a="check"' + (S.checking ? " disabled" : "") + ">" + (S.checking ? "检查中" : "立即检查") + "</button></div></section>";
+    h += entryRow("costs", "费用统计", t.n ? costText(t.by) + "，共 " + t.n + " 次解读" : "还没有解读记录");
+    h += entryRow("store", "储存空间", "查看占用，清理缓存和旧记录");
     h += '<div class="ur-sec">更新记录</div>';
     if (!S.index.length) h += '<p class="ur-empty">还没有记录。第一次检查会建立基准快照，之后作者每次更新，这里都会多一条。</p>';
     else S.index.forEach(function (r) { h += rowHtml(r); });
@@ -628,9 +805,10 @@
   }
   function rowHtml(r) {
     var sub = r.kind === "baseline" ? "基准快照" : r.kind === "repack" ? "重新打包，无可见变化" : "新增 " + r.na + " 条，删除 " + r.nr + " 条";
-    if (r.ai) sub += "，已有 AI 解读";
+    if (r.ai) sub += "，已解读 " + r.ai + " 次";
     var dot = r.unread ? "on" : r.kind === "change" ? "" : "off";
-    return '<button class="ur-row" data-a="open" data-id="' + r.id + '"><i class="ur-dot ' + dot + '"></i><div class="ur-rm"><b>' + esc(r.build ? "Build " + r.build : "未读到 Build 时间") + "</b><small>" + esc(sub) + "</small></div><time>" + shortTime(r.at) + "</time></button>";
+    return '<button class="ur-row" data-a="open" data-id="' + r.id + '"><i class="ur-dot ' + dot + '"></i><div class="ur-rm"><b>' + esc(buildLabel(r)) + "</b><small>" + esc(sub) + "</small>" +
+      (r.note ? '<small class="ur-rn">备注：' + esc(cut(r.note, 40)) + "</small>" : "") + "</div><time>" + shortTime(r.at) + "</time></button>";
   }
   function itemHtml(x, key) {
     var near = x.p || x.n ? '<div class="ur-near">附近：' + (x.p ? "「" + esc(x.p) + "」" : "") + (x.p && x.n ? " … " : "") + (x.n ? "「" + esc(x.n) + "」" : "") + "</div>" : "";
@@ -667,26 +845,34 @@
       return l.trim() ? "<p>" + esc(l) + "</p>" : "";
     }).join("");
   }
-  function aiBlock(a) {
-    return '<div class="ur-ai"><div class="ur-aim">' + esc(a.via) + "，" + shortTime(a.at) + (a.cut ? "，记录太长，只发送了前一部分" : "") + "</div>" + aiFmt(a.text) + "</div>";
+  function aiBlock(l, output) {
+    return '<div class="ur-ai"><div class="ur-aim">' + esc(l.via) + "，" + shortTime(l.at) + "，花费 " + money(l.cur, l.cost) + (l.est ? "（估算）" : "") + (l.cut ? "，记录太长，只发送了前一部分" : "") + "</div>" + aiFmt(output) + "</div>";
   }
   function aiSection(r) {
     if (!(r.added || []).length && !(r.removed || []).length) return "";
-    var s = S.set, list = r.ai || [], via = s.useRoche ? "Roche 主 AI" : PROV[s.provider].n + (s.model ? " " + s.model : "");
+    var s = S.set, logs = S.ailog.filter(function (l) { return l.rid === r.id; });
+    var via = s.useRoche ? "Roche 主 AI" : PROV[s.provider].n + (s.model ? " " + s.model : "");
     var h = '<div class="ur-sec">AI 解读</div>';
     if (S.aiBusy) h += '<div class="ur-ai live">' + aiFmt(S.aiLive || "正在等待回复…") + "</div>";
-    else if (list.length) h += aiBlock(list[0]);
+    else if (S.recLast && S.recLast.text) h += aiBlock(S.recLast.log, S.recLast.text.output);
     h += '<p class="ur-tip">AI 只能根据上面的原始记录推测，说法不一定准确，一切以原始记录为准。</p>';
-    h += '<button class="ur-btn wide" data-a="ai"' + (S.aiBusy ? " disabled" : "") + ">" + (S.aiBusy ? "解读中" : list.length ? "重新解读" : "让 AI 解读这次变化") + "</button>";
+    h += '<button class="ur-btn wide" data-a="ai"' + (S.aiBusy ? " disabled" : "") + ">" + (S.aiBusy ? "解读中" : logs.length ? "重新解读" : "让 AI 解读这次变化") + "</button>";
     h += '<p class="ur-tip ur-c">会调用 1 次 AI（' + esc(via) + "）</p>";
-    if (list.length > 1 && !S.aiBusy) h += '<details class="ur-old"><summary>之前的解读 ' + (list.length - 1) + " 次</summary>" + list.slice(1).map(aiBlock).join("") + "</details>";
+    if (logs.length > 1 && !S.aiBusy) {
+      if (S.oldTexts) h += S.oldTexts.map(function (p) { return aiBlock(p.log, p.text ? p.text.output : "（文本已删除）"); }).join("");
+      else h += '<button class="ur-more" data-a="oldai">查看之前的 ' + (logs.length - 1) + " 次解读</button>";
+    }
     return h;
+  }
+  function noteLine(r) {
+    var n = S.notes[r.id];
+    return '<div class="ur-nt">' + (n ? "备注：" + esc(n.text) + ' <button class="ur-link" data-a="note">编辑</button>' : '<button class="ur-link" data-a="note">添加备注</button>') + "</div>";
   }
   function recHtml() {
     var r = S.rec;
     if (!r) return header("更新记录", "home") + '<div class="ur-body"><p class="ur-empty">读取中…</p></div>';
-    var h = header(r.build ? "Build " + r.build : "更新记录", "home") + '<div class="ur-body">';
-    h += '<p class="ur-meta">' + (r.kind !== "baseline" ? "从 " + esc(r.prevBuild || "未知版本") + "<br>到 " + esc(r.build || "未知版本") + "<br>" : "") + "检查于 " + esc(fullTime(r.at)) + "</p>";
+    var h = header(buildLabel(r), "home") + '<div class="ur-body">';
+    h += '<p class="ur-meta">' + (r.kind !== "baseline" ? "从 " + esc(buildLabel({ build: r.prevBuild, ver: r.prevVer })) + "<br>到 " + esc(buildLabel(r)) + "<br>" : "") + "检查于 " + esc(fullTime(r.at)) + "</p>" + noteLine(r);
     if (r.kind === "baseline") {
       return h + '<p class="ur-para">这是第一次检查建立的基准快照，收录了 ' + r.stats.texts + " 条文字、" + r.stats.files + " 个文件。作者下次更新后，插件会拿新版本和它对比。</p></div>";
     }
@@ -695,6 +881,75 @@
     h += '<div class="ur-foot"><button class="ur-link" data-a="copy">复制原始记录</button></div>';
     return h + "</div>";
   }
+
+  // ----- 费用统计页 -----
+  function callRow(l) {
+    var open = S.openCall === l.id;
+    var h = '<div class="ur-call' + (open ? " open" : "") + '"><button class="ur-call-h" data-a="call" data-id="' + l.id + '"><div class="ur-call-t"><span>' + shortTime(l.at) + "　" + esc(l.via) + "</span><b>" + money(l.cur, l.cost) + "</b></div><small>用时 " +
+      secs(l.dur) + "，首字 " + secs(l.ttft) + "，入 " + nfmt(l.tin) + " / 出 " + nfmt(l.tout) + " tokens" + (l.est ? "（估算）" : "") + "</small></button>";
+    if (open) {
+      var tx = S.callText;
+      h += '<div class="ur-call-b"><div class="ur-desc">当时的价格：' + esc(rateText(l.rate)) + "</div>";
+      if (tx === undefined || tx === null) h += '<p class="ur-tip">读取中…</p>';
+      else if (tx === false) h += '<p class="ur-tip">这条的文本已经没有了</p>';
+      else h += '<div class="ur-grp">输出文本</div><pre>' + esc(tx.output || "") + '</pre><div class="ur-grp">输入文本</div><pre>' + esc(tx.input || "（没有记录）") + "</pre>";
+      h += '<button class="ur-link danger ur-gap2" data-a="delcall" data-id="' + l.id + '">删除这条</button></div>';
+    }
+    return h + "</div>";
+  }
+  function costHtml() {
+    var t = totals(), h = header("费用统计", "home") + '<div class="ur-body">';
+    h += '<section class="ur-hero"><div class="ur-k">总费用</div><div class="ur-build">' + esc(costText(t.by)) + '</div><div class="ur-note">共 ' + t.n + " 次请求，" + nfmt(t.tin + t.tout) + " tokens" + (t.est ? "（含估算）" : "") + "</div></section>";
+    if (!S.ailog.length) return h + '<p class="ur-empty">还没有解读记录。在某条更新记录里点「让 AI 解读」后，费用会记在这里。</p></div>';
+    var groups = [], map = {};
+    S.ailog.forEach(function (l) {
+      var g = map[l.rid];
+      if (!g) { g = map[l.rid] = { rid: l.rid, build: l.build, ver: l.ver, logs: [], by: {} }; groups.push(g); }
+      g.logs.push(l); g.by[l.cur] = (g.by[l.cur] || 0) + (l.cost || 0);
+    });
+    groups.forEach(function (g) {
+      var alive = S.index.some(function (x) { return x.id === g.rid; }), note = S.notes[g.rid];
+      h += '<div class="ur-gt"><b>' + esc(buildLabel(g)) + "</b><span>" + g.logs.length + " 次，" + esc(costText(g.by)) + "</span></div>";
+      if (note) h += '<div class="ur-nt">备注：' + esc(note.text) + "</div>";
+      if (!alive) h += '<div class="ur-note">这个快照已被删除，只保留了解读记录</div>';
+      g.logs.forEach(function (l) { h += callRow(l); });
+      h += '<button class="ur-link danger ur-gap2" data-a="delgroupai" data-id="' + g.rid + '">删除这个快照的全部解读</button>';
+    });
+    h += '<div class="ur-foot"><button class="ur-link danger" data-a="clearcost">清空所有费用记录</button></div>';
+    return h + "</div>";
+  }
+
+  // ----- 储存空间页 -----
+  function storeHtml() {
+    var st = S.store, s = S.set;
+    var h = header("储存空间", "home") + '<div class="ur-body">';
+    if (!st) return h + '<p class="ur-empty">正在计算占用…</p></div>';
+    var total = st.snap + st.cache + st.ai + st.notes;
+    h += '<section class="ur-hero"><div class="ur-k">插件数据占用（约）</div><div class="ur-build">' + fmtSize(total) + "</div></section>";
+    function row(t, sub, size) { return '<div class="ur-sr"><div><b>' + t + "</b><small>" + sub + "</small></div><em>" + size + "</em></div>"; }
+    h += row("解读记录", st.nai + " 条，含输入输出文本和费用", fmtSize(st.ai));
+    h += row("快照", st.nrec + " 个，另有 1 份用于下次对比的最新基准", fmtSize(st.snap));
+    h += row("缓存", "每条变化旁边的原始代码片段", fmtSize(st.cache));
+    h += row("备注", st.nnote + " 条", fmtSize(st.notes));
+    h += row("配置", "API 和价格设置，不会被任何清理删除", fmtSize(st.cfg));
+    h += '<div class="ur-f"><div class="ur-line"><div><div class="ur-lb">保留最新快照</div><div class="ur-desc">打开后，清理时会保留最新的快照和用于对比的基准，不影响下次版本对比。</div></div>' + sw("keepLatest", s.keepLatest) + "</div></div>";
+    h += '<div class="ur-sec">清理</div>';
+    h += '<div class="ur-sr"><div><b>清理缓存</b><small>风险低，不影响解读记录和快照</small></div><button class="ur-btn ghost" data-a="clearcache">清理</button></div>';
+    h += entryRow("cleanspec", "清理指定数据", "按单个快照、按时间范围");
+    h += entryRow("cleanallm", "清理全部可清理数据", "解读记录、快照、缓存；保留 API 配置");
+    var nk = Object.keys(S.notes);
+    if (nk.length) {
+      h += '<div class="ur-sec">备注</div>';
+      nk.sort(function (a, b) { return S.notes[b].at - S.notes[a].at; }).forEach(function (k) {
+        var n = S.notes[k], alive = S.index.some(function (x) { return String(x.id) === String(k); });
+        h += '<div class="ur-sr"><div><b>' + esc(cut(n.text, 40)) + "</b><small>" + esc(n.build || "") + (alive ? "" : "，快照已删除") + '</small></div><button class="ur-link danger" data-a="delnote" data-id="' + k + '">删除</button></div>';
+      });
+      h += '<div class="ur-foot"><button class="ur-link danger" data-a="clearnotes">清空所有备注</button></div>';
+    }
+    return h + "</div>";
+  }
+
+  // ----- 设置页 -----
   function sw(k, on) { return '<button class="ur-sw' + (on ? " on" : "") + '" data-a="sw" data-k="' + k + '" aria-pressed="' + !!on + '"></button>'; }
   function modelList() {
     if (!S.modelOpen || !S.models.length) return "";
@@ -704,7 +959,7 @@
     return list.slice(0, 300).map(function (m) { return '<button class="ur-mi" data-a="pick" data-m="' + esc(m) + '">' + esc(m) + "</button>"; }).join("");
   }
   function setHtml() {
-    var s = S.set, p = PROV[s.provider] || PROV.openai;
+    var s = S.set, p = PROV[s.provider] || PROV.openai, pr = s.price;
     var h = header("设置", "home") + '<div class="ur-body">';
     h += '<div class="ur-f"><div class="ur-line"><div><div class="ur-lb">使用 Roche 主 AI 设置</div><div class="ur-desc">打开后直接调用 Roche 当前的 AI 配置，下面几项不用填。</div></div>' + sw("useRoche", s.useRoche) + "</div></div>";
     h += '<div class="ur-api' + (s.useRoche ? " dim" : "") + '">';
@@ -720,9 +975,14 @@
     h += '<div class="ur-f"><div class="ur-lb">响应温度 / TEMPERATURE<b class="ur-tv">' + Number(s.temperature).toFixed(1) + '</b></div><input class="ur-rg" type="range" min="0" max="2" step="0.1" data-k="temperature" value="' + s.temperature + '"><div class="ur-ends"><span>精准 (0.0)</span><span>创意 (2.0)</span></div></div>';
     h += '<div class="ur-f"><div class="ur-line"><div class="ur-lb">流式响应 / STREAMING</div>' + sw("stream", s.stream) + "</div></div>";
     h += "</div>";
+    h += '<div class="ur-f"><div class="ur-lb">费用计算 / PRICING</div><div class="ur-seg"><button data-a="pmode" data-m="call" class="' + (pr.mode === "call" ? "on" : "") + '">按次</button><button data-a="pmode" data-m="token" class="' + (pr.mode === "token" ? "on" : "") + '">按量</button></div>' +
+      '<div class="ur-lb ur-gap">货币符号</div><input class="ur-in" data-k="price.cur" value="' + esc(pr.cur) + '" placeholder="¥" maxlength="6" autocomplete="off">' +
+      (pr.mode === "call"
+        ? '<div class="ur-lb ur-gap">单次费用</div><input class="ur-in" inputmode="decimal" data-k="price.call" value="' + esc(pr.call) + '" placeholder="例如 0.02">'
+        : '<div class="ur-lb ur-gap">输入价格（每百万 tokens）</div><input class="ur-in" inputmode="decimal" data-k="price.pin" value="' + esc(pr.pin) + '" placeholder="例如 3"><div class="ur-lb ur-gap">输出价格（每百万 tokens）</div><input class="ur-in" inputmode="decimal" data-k="price.pout" value="' + esc(pr.pout) + '" placeholder="例如 15">') +
+      '<div class="ur-desc">每次解读会把当时的价格记进记录，之后改价格不影响历史费用。Roche 主 AI 也按这里的价格算，token 数是按字数估算的。</div></div>';
     h += '<div class="ur-f"><div class="ur-line"><div><div class="ur-lb">连接测试</div><div class="ur-desc">使用当前配置发送真实请求，并在弹窗中查看请求预览和响应详情。</div></div><button class="ur-btn ghost" data-a="test">测试</button></div></div>';
-    h += '<div class="ur-f"><div class="ur-lb">数据 / DATA</div><div class="ur-desc">已保存 ' + S.index.length + " 条更新记录。记录存在插件自己的数据库里，卸载插件时不一定会被清掉，不需要时可以在这里清空。</div>" +
-      '<button class="ur-link danger ur-gap2" data-a="clear">清空所有记录</button></div>';
+    h += '<div class="ur-f"><div class="ur-line"><div><div class="ur-lb">诊断 Build</div><div class="ur-desc">读不到 Build 时间时用：会重新读一遍网站，把代码里出现 Build 的位置列出来，可以复制发给开发者。</div></div><button class="ur-btn ghost" data-a="diag">诊断</button></div></div>';
     h += '<p class="ur-ver">Roche 更新雷达 v' + VER + "<br>GoldFuchs &amp; Claude</p>";
     return h + "</div>";
   }
@@ -730,7 +990,8 @@
   function render(top) {
     if (!S || !S.alive) return;
     var b = S.viewEl.querySelector(".ur-body"), st = b ? b.scrollTop : 0;
-    S.viewEl.innerHTML = S.view === "home" ? homeHtml() : S.view === "rec" ? recHtml() : setHtml();
+    var v = S.view;
+    S.viewEl.innerHTML = v === "home" ? homeHtml() : v === "rec" ? recHtml() : v === "cost" ? costHtml() : v === "store" ? storeHtml() : setHtml();
     var nb = S.viewEl.querySelector(".ur-body");
     if (nb) nb.scrollTop = top != null ? top : st;
   }
@@ -762,17 +1023,165 @@
   }
   function closeModal() { if (S.modal) { S.modal.remove(); S.modal = null; } }
 
+  // ---------- 记录、备注 ----------
   async function openRec(id) {
-    S.rec = null; S.limits = {};
+    S.rec = null; S.limits = {}; S.recLast = null; S.oldTexts = null;
     go("rec", 0);
     var r = null;
     try { r = await DB.get("rec:" + id); } catch (e) {}
     if (!S.alive || S.view !== "rec") return;
     if (!r) { toast("这条记录读取失败"); go("home"); return; }
+    // 1.0 版留下的解读：搬到新的费用记录里
+    if (r.ai && r.ai.length) {
+      try {
+        r.ai.slice().reverse().forEach(function (a, i) {
+          var lid = String(a.at) + (100 + i);
+          S.ailog.unshift({ id: lid, rid: r.id, build: r.build, ver: r.ver || "", at: a.at, via: a.via, dur: null, ttft: null, tin: 0, tout: 0, est: true, cur: priceNow().cur, rate: priceNow(), cost: 0, cut: a.cut });
+          DB.set("aitext:" + lid, { input: "", output: a.text });
+        });
+        delete r.ai;
+        await DB.set("rec:" + r.id, r); await saveLog(); await refreshIndexMeta();
+      } catch (e) {}
+    }
     S.rec = r;
+    var logs = S.ailog.filter(function (l) { return l.rid === r.id; });
+    if (logs.length) { try { S.recLast = { log: logs[0], text: await DB.get("aitext:" + logs[0].id) }; } catch (e) {} }
     if (r.unread) { r.unread = false; try { await DB.set("rec:" + r.id, r); await updateIndex(r); } catch (e) {} }
-    render(0);
+    if (S.alive && S.view === "rec") render(0);
   }
+  async function loadOldAI() {
+    var logs = S.ailog.filter(function (l) { return l.rid === S.rec.id; }).slice(1);
+    var out = [];
+    for (var i = 0; i < logs.length; i++) out.push({ log: logs[i], text: await DB.get("aitext:" + logs[i].id) });
+    S.oldTexts = out;
+    render();
+  }
+  function openNote(rid) {
+    var n = S.notes[rid];
+    openModal("备注", '<textarea class="ur-ta" maxlength="200" placeholder="给这次快照写点备注（200 字内）">' + esc(n ? n.text : "") + '</textarea><div class="ur-mbtns">' + (n ? '<button class="ur-btn ghost" data-a="notedel">删除备注</button>' : "") + '<button class="ur-btn" data-a="notesave">保存</button></div>');
+    S.noteRid = rid;
+  }
+  async function saveNote(del) {
+    var rid = S.noteRid, ta = S.modal && S.modal.querySelector("textarea"), v = ta ? ta.value.trim() : "";
+    if (del || !v) delete S.notes[rid];
+    else S.notes[rid] = { text: v, build: S.rec ? buildLabel(S.rec) : "", at: Date.now() };
+    try { await saveNotes(); await refreshIndexMeta(); } catch (e) { toast("保存失败：" + e.message); }
+    closeModal(); render();
+  }
+
+  // ---------- 费用记录操作 ----------
+  async function delLogs(ids) {
+    for (var i = 0; i < ids.length; i++) await DB.del("aitext:" + ids[i]);
+    S.ailog = S.ailog.filter(function (l) { return ids.indexOf(l.id) < 0; });
+    await saveLog();
+    await refreshIndexMeta();
+  }
+
+  // ---------- 储存空间 ----------
+  var ENC = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  function bsize(v) { try { return new Blob([JSON.stringify(v)]).size; } catch (e) { return 0; } }
+  function codeBytes(items) {
+    var n = 0;
+    (items || []).forEach(function (x) { if (x.code) n += (ENC ? ENC.encode(x.code).length : x.code.length * 2) + 10; });
+    return n;
+  }
+  async function calcStore() {
+    var st = { nai: S.ailog.length, ai: 0, nrec: 0, snap: 0, cache: 0, nnote: Object.keys(S.notes).length, notes: bsize(S.notes), cfg: bsize(S.set) };
+    var base = await DB.get("baseline"), recSz = 0, baseSz = 0, code = 0;
+    if (base) { baseSz = bsize(base); Object.keys(base.files).forEach(function (u) { code += codeBytes(base.files[u].items); }); }
+    var idx = (await DB.get("index")) || [];
+    for (var i = 0; i < idx.length; i++) {
+      var r = await DB.get("rec:" + idx[i].id);
+      if (!r) continue;
+      st.nrec++; recSz += bsize(r); code += codeBytes((r.added || []).concat(r.removed || []));
+    }
+    st.snap = Math.max(0, baseSz + recSz - code); st.cache = code;
+    st.ai = bsize(S.ailog);
+    for (var j = 0; j < S.ailog.length; j++) { var tx = await DB.get("aitext:" + S.ailog[j].id); if (tx) st.ai += bsize(tx); }
+    return st;
+  }
+  async function refreshStore() {
+    S.store = null;
+    if (S.alive && S.view === "store") render();
+    var st = null;
+    try { st = await calcStore(); } catch (e) { toast("计算占用失败：" + e.message); }
+    if (S.alive) { S.store = st; if (S.view === "store") render(); }
+  }
+  function stripCode(items) { (items || []).forEach(function (x) { delete x.code; }); }
+  async function clearCache(silent) {
+    if (!silent && !(await confirmBox("清理缓存", "会清掉所有记录里的原始代码片段。解读记录、快照和文字对比都不受影响。继续吗？"))) return;
+    var base = await DB.get("baseline");
+    if (base) { Object.keys(base.files).forEach(function (u) { stripCode(base.files[u].items); }); await DB.set("baseline", base); }
+    var idx = (await DB.get("index")) || [];
+    for (var i = 0; i < idx.length; i++) {
+      var r = await DB.get("rec:" + idx[i].id);
+      if (!r) continue;
+      stripCode(r.added); stripCode(r.removed);
+      await DB.set("rec:" + r.id, r);
+    }
+    if (S.rec) { stripCode(S.rec.added); stripCode(S.rec.removed); }
+    if (!silent) { toast("缓存已清理"); await refreshStore(); }
+  }
+  function protectedId() { return S.set.keepLatest && S.index[0] ? S.index[0].id : null; }
+  async function delSnapshots(ids) {
+    for (var i = 0; i < ids.length; i++) await DB.del("rec:" + ids[i]);
+    S.index = S.index.filter(function (x) { return ids.indexOf(x.id) < 0; });
+    await DB.set("index", S.index);
+  }
+  function openCleanSpec() {
+    var keepId = protectedId();
+    var h = '<div class="ur-sec">按时间范围</div><div class="ur-desc">快照</div><div class="ur-pills">' +
+      [7, 30, 90].map(function (d) { return '<button class="ur-pill" data-a="delold" data-k="snap" data-d="' + d + '">' + d + " 天前</button>"; }).join("") +
+      '</div><div class="ur-desc ur-gap2">解读记录</div><div class="ur-pills">' +
+      [7, 30, 90].map(function (d) { return '<button class="ur-pill" data-a="delold" data-k="ai" data-d="' + d + '">' + d + " 天前</button>"; }).join("") + "</div>";
+    h += '<div class="ur-sec">删除单个快照</div>';
+    if (!S.index.length) h += '<p class="ur-tip">还没有快照</p>';
+    S.index.forEach(function (x) {
+      h += '<div class="ur-file"><span>' + esc(buildLabel(x)) + "　" + shortTime(x.at) + "</span>" + (x.id === keepId ? "<em>最新，已保留</em>" : '<button class="ur-link danger" data-a="delsnap" data-id="' + x.id + '">删除</button>') + "</div>";
+    });
+    h += '<p class="ur-tip">删除快照时，它名下的解读和费用记录会保留。单条解读请到「费用统计」里删。</p>';
+    openModal("清理指定数据", h);
+  }
+  async function delOld(kind, days) {
+    var cutoff = Date.now() - days * 864e5;
+    if (kind === "snap") {
+      var keepId = protectedId();
+      var ids = S.index.filter(function (x) { return x.at < cutoff && x.id !== keepId; }).map(function (x) { return x.id; });
+      if (!ids.length) { toast("没有符合条件的快照"); return; }
+      if (!(await confirmBox("删除快照", "将删除 " + ids.length + " 个 " + days + " 天前的快照（它们名下的解读和费用记录会保留）。继续吗？"))) return;
+      await delSnapshots(ids);
+    } else {
+      var lids = S.ailog.filter(function (l) { return l.at < cutoff; }).map(function (l) { return l.id; });
+      if (!lids.length) { toast("没有符合条件的解读记录"); return; }
+      if (!(await confirmBox("删除解读记录", "将删除 " + lids.length + " 条 " + days + " 天前的解读记录，费用统计会相应减少。继续吗？"))) return;
+      await delLogs(lids);
+    }
+    toast("已删除");
+    openCleanSpec();
+    refreshStore();
+  }
+  function openCleanAll() {
+    var keep = S.set.keepLatest;
+    openModal("清理全部可清理数据", '<p class="ur-para">将删除：全部解读记录和费用记录、' + (keep ? "除最新一个以外的所有快照" : "全部快照（包括用来做下次对比的基准，下次检查会重新建立）") + "、缓存。<br>不会动：API 配置和价格设置。<br>备注要不要一起删，请选：</p>" +
+      '<button class="ur-btn wide" data-a="cleanall" data-n="0">清理，保留备注</button><button class="ur-btn ghost wide" data-a="cleanall" data-n="1">清理，备注也删除</button><div class="ur-foot"><button class="ur-link" data-a="mclose">取消</button></div>');
+  }
+  async function cleanAll(delNotes) {
+    var keep = S.set.keepLatest;
+    closeModal();
+    try {
+      var lids = S.ailog.map(function (l) { return l.id; });
+      await delLogs(lids);
+      var keepId = keep && S.index[0] ? S.index[0].id : null;
+      await delSnapshots(S.index.filter(function (x) { return x.id !== keepId; }).map(function (x) { return x.id; }));
+      if (!keep) { await DB.del("baseline"); await DB.del("meta"); S.meta = {}; }
+      await clearCache(true);
+      if (delNotes) { S.notes = {}; await saveNotes(); }
+      await refreshIndexMeta();
+      toast("已清理");
+    } catch (e) { toast("清理失败：" + e.message); }
+    refreshStore();
+  }
+
   function copyText(t) {
     if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t);
     return new Promise(function (res, rej) {
@@ -783,37 +1192,68 @@
       ta.remove();
     });
   }
-  async function clearAll() {
-    if (!(await confirmBox("清空所有记录", "所有更新记录、AI 解读和基准快照都会删除，下次检查会重新建立基准。设置会保留。继续吗？"))) return;
-    try { await DB.clear(); S.index = []; S.meta = {}; toast("已清空"); } catch (e) { toast("清空失败：" + e.message); }
-    render();
-  }
 
   function onClick(e) {
     var a = e.target.closest("[data-a]");
     if (!a || !S.root.contains(a)) return;
-    var act = a.dataset.a;
+    var act = a.dataset.a, id = a.dataset.id;
     if (act === "close") { try { S.roche.ui.closeApp(); } catch (x) {} }
     else if (act === "settings") go("set", 0);
-    else if (act === "home") { S.modelOpen = false; go("home"); }
+    else if (act === "home") { S.modelOpen = false; S.openCall = null; go("home"); }
     else if (act === "check") runCheck();
-    else if (act === "open") openRec(+a.dataset.id);
+    else if (act === "open") openRec(+id);
     else if (act === "code") { if (!e.target.closest("pre")) a.classList.toggle("open"); }
     else if (act === "more") { var k = a.dataset.k; if (k === "files") S.limits.files = 1; else S.limits[k] = (S.limits[k] || SHOW) + SHOW; render(); }
     else if (act === "ai") runAI();
+    else if (act === "oldai") loadOldAI();
+    else if (act === "note") openNote(S.rec.id);
+    else if (act === "notesave") saveNote(false);
+    else if (act === "notedel") saveNote(true);
     else if (act === "copy") { if (S.rec) copyText(diffText(S.rec, Infinity).s).then(function () { toast("已复制原始记录"); }, function () { toast("复制失败"); }); }
     else if (act === "sw") { var key = a.dataset.k; S.set[key] = !S.set[key]; saveSet(); render(); }
+    else if (act === "pmode") { S.set.price.mode = a.dataset.m; saveSet(); render(); }
     else if (act === "models") { if (!S.modelBusy) fetchModels(); }
     else if (act === "pick") { S.set.model = a.dataset.m; S.modelOpen = false; saveSet(); render(); }
     else if (act === "eye") { var inp = a.parentNode.querySelector("input"); inp.type = inp.type === "password" ? "text" : "password"; }
     else if (act === "test") runTest();
-    else if (act === "clear") clearAll();
+    else if (act === "diag") runDiag();
+    else if (act === "copydiag") copyText(S.diagText || "").then(function () { toast("已复制诊断结果"); }, function () { toast("复制失败"); });
+    else if (act === "costs") go("cost", 0);
+    else if (act === "call") {
+      if (S.openCall === id) { S.openCall = null; render(); return; }
+      S.openCall = id; S.callText = null; render();
+      DB.get("aitext:" + id).then(function (tx) { if (S.openCall === id) { S.callText = tx || false; render(); } });
+    }
+    else if (act === "delcall") {
+      confirmBox("删除这条", "删除后费用统计会相应减少。继续吗？").then(function (ok) { if (ok) delLogs([id]).then(function () { S.openCall = null; render(); }); });
+    }
+    else if (act === "delgroupai") {
+      var gids = S.ailog.filter(function (l) { return String(l.rid) === id; }).map(function (l) { return l.id; });
+      confirmBox("删除解读", "将删除这个快照名下的 " + gids.length + " 条解读记录，费用统计会相应减少。继续吗？").then(function (ok) { if (ok) delLogs(gids).then(function () { render(); }); });
+    }
+    else if (act === "clearcost") {
+      confirmBox("清空费用记录", "所有解读记录和费用统计都会删除，快照不受影响。继续吗？").then(function (ok) { if (ok) delLogs(S.ailog.map(function (l) { return l.id; })).then(function () { toast("已清空"); render(); }); });
+    }
+    else if (act === "store") { go("store", 0); refreshStore(); }
+    else if (act === "clearcache") clearCache(false);
+    else if (act === "cleanspec") openCleanSpec();
+    else if (act === "cleanallm") openCleanAll();
+    else if (act === "cleanall") cleanAll(a.dataset.n === "1");
+    else if (act === "delold") delOld(a.dataset.k, +a.dataset.d);
+    else if (act === "delsnap") {
+      confirmBox("删除快照", "删除这个快照（它名下的解读和费用记录会保留）。继续吗？").then(function (ok) { if (ok) delSnapshots([+id]).then(function () { openCleanSpec(); refreshStore(); }); });
+    }
+    else if (act === "delnote") { delete S.notes[id]; saveNotes().then(refreshIndexMeta).then(function () { render(); refreshStore(); }); }
+    else if (act === "clearnotes") {
+      confirmBox("清空备注", "所有快照备注都会删除。继续吗？").then(function (ok) { if (ok) { S.notes = {}; saveNotes().then(refreshIndexMeta).then(function () { render(); refreshStore(); }); } });
+    }
     else if (act === "mclose") closeModal();
   }
   function onInput(e) {
     var t = e.target, k = t.dataset && t.dataset.k;
     if (!k || k === "provider") return;
     if (k === "modelQ") { S.modelQ = t.value; var ml = S.viewEl.querySelector(".ur-ml"); if (ml) ml.innerHTML = modelList(); return; }
+    if (k.indexOf("price.") === 0) { S.set.price[k.slice(6)] = t.value.trim(); saveSet(); return; }
     if (k === "temperature") { S.set.temperature = Math.round(parseFloat(t.value) * 10) / 10; var tv = S.viewEl.querySelector(".ur-tv"); if (tv) tv.textContent = S.set.temperature.toFixed(1); }
     else S.set[k] = t.value.trim();
     saveSet();
@@ -837,24 +1277,29 @@
 & .ur-hero{padding:12px 0 24px;border-bottom:1px solid var(--hair)}
 & .ur-k{font-size:13px;color:var(--mut)}
 & .ur-build{margin:6px 0 2px;font-size:30px;font-weight:300;letter-spacing:-.02em;line-height:1.2;font-variant-numeric:tabular-nums;word-break:break-word}
-& .ur-note{margin-top:6px;font-size:12.5px;color:var(--mut)}
+& .ur-note{margin-top:6px;font-size:12.5px;line-height:1.6;color:var(--mut)}
 & .ur-st{display:flex;align-items:center;gap:14px;margin-top:20px}
 & .ur-status{flex:1;min-width:0;font-size:13px;line-height:1.6;color:#5d5d5a}
 & .ur-btn{flex:0 0 auto;height:36px;padding:0 18px;border-radius:18px;background:var(--ink);color:#fff;font-size:14px;font-weight:500}
 & .ur-btn[disabled]{opacity:.4}
 & .ur-btn.ghost{background:var(--fill);color:var(--ink)}
-& .ur-btn.wide{display:block;width:100%;height:46px;border-radius:23px;margin-top:14px}
+& .ur-btn.wide{display:block;width:100%;height:46px;border-radius:23px;margin-top:12px}
 & .ur-sec{margin:26px 0 6px;font-size:13px;color:var(--mut)}
 & .ur-empty,& .ur-para{margin:14px 0;font-size:14px;color:#5d5d5a;line-height:1.75}
 & .ur-row{display:flex;align-items:center;gap:12px;width:100%;padding:14px 0;text-align:left;border-bottom:1px solid var(--hair)}
+& .ur-ch{flex:0 0 18px;width:18px;height:18px;color:#b9b9b5}
+& .ur-ch svg{width:18px;height:18px;display:block}
 & .ur-dot{flex:0 0 7px;height:7px;border-radius:50%;background:#bdbdb9}
 & .ur-dot.on{background:var(--dot)}
 & .ur-dot.off{background:transparent;box-shadow:inset 0 0 0 1px #c8c8c4}
 & .ur-rm{flex:1;min-width:0}
 & .ur-rm b{display:block;font-weight:500;font-size:15px;font-variant-numeric:tabular-nums}
 & .ur-rm small{display:block;margin-top:2px;font-size:12.5px;color:var(--mut)}
+& .ur-rm small.ur-rn{color:#6a6a66}
 & .ur-row time{flex:0 0 auto;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
 & .ur-meta{margin:4px 0 0;font-size:13px;color:var(--mut);line-height:1.7}
+& .ur-nt{margin:8px 0 0;font-size:13.5px;line-height:1.7;color:#5d5d5a}
+& .ur-nt .ur-link{margin-left:6px}
 & .ur-grp{margin:16px 0 2px;font-size:12px;color:var(--mut)}
 & .ur-it{padding:11px 0;border-bottom:1px solid var(--hair)}
 & .ur-it-t{display:flex;gap:10px;align-items:baseline}
@@ -866,7 +1311,7 @@
 & .ur-code{display:none;margin:8px 0 0 24px;padding:10px 12px;border-radius:10px;background:var(--fill);font:11.5px/1.6 ui-monospace,Menlo,monospace;color:#444;white-space:pre-wrap;word-break:break-all;-webkit-user-select:text;user-select:text}
 & .ur-it.open .ur-code{display:block}
 & .ur-more{display:block;margin:12px 0 0;font-size:13px;text-decoration:underline;text-underline-offset:3px}
-& .ur-file{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--hair);font-size:13px}
+& .ur-file{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--hair);font-size:13px}
 & .ur-file span{min-width:0;word-break:break-all}
 & .ur-file em{flex:0 0 auto;font-style:normal;color:var(--mut)}
 & .ur-ai{padding:2px 0 8px;border-bottom:1px solid var(--hair);-webkit-user-select:text;user-select:text}
@@ -875,11 +1320,27 @@
 & .ur-aim{margin-top:4px;font-size:12px;color:var(--mut)}
 & .ur-tip{margin:10px 0 0;font-size:12px;line-height:1.6;color:var(--mut)}
 & .ur-c{text-align:center}
-& .ur-old{margin-top:20px}
-& .ur-old summary{font-size:13px;color:var(--mut)}
 & .ur-foot{margin-top:30px;text-align:center}
 & .ur-link{font-size:13px;color:var(--mut);text-decoration:underline;text-underline-offset:3px}
 & .ur-link.danger{color:var(--del)}
+& .ur-gt{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:26px 0 2px}
+& .ur-gt b{font-size:15px;font-weight:500;font-variant-numeric:tabular-nums}
+& .ur-gt span{flex:0 0 auto;font-size:12.5px;color:var(--mut)}
+& .ur-call{border-bottom:1px solid var(--hair)}
+& .ur-call-h{display:block;width:100%;padding:12px 0;text-align:left}
+& .ur-call-t{display:flex;justify-content:space-between;gap:10px;font-size:14px}
+& .ur-call-t span{min-width:0;word-break:break-all}
+& .ur-call-t b{flex:0 0 auto;font-weight:500;font-variant-numeric:tabular-nums}
+& .ur-call-h small{display:block;margin-top:3px;font-size:12px;line-height:1.6;color:var(--mut)}
+& .ur-call-b{padding:0 0 14px}
+& .ur-call-b pre,& .ur-sh-bd pre{margin:6px 0 0;padding:12px;border-radius:12px;background:var(--fill);font:11.5px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
+& .ur-sr{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 0;border-bottom:1px solid var(--hair)}
+& .ur-sr b{display:block;font-weight:500;font-size:15px}
+& .ur-sr small{display:block;margin-top:2px;font-size:12px;line-height:1.5;color:var(--mut)}
+& .ur-sr em{flex:0 0 auto;font-style:normal;font-variant-numeric:tabular-nums}
+& .ur-sr > div{min-width:0}
+& .ur-pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+& .ur-pill{height:34px;padding:0 14px;border-radius:17px;background:var(--fill);font-size:13px}
 & .ur-f{padding:20px 0;border-bottom:1px solid var(--hair)}
 & .ur-lb{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;font-size:12px;font-weight:600;letter-spacing:.06em;color:#55554f}
 & .ur-gap{margin-top:18px}
@@ -889,12 +1350,18 @@
 & .ur-in.mono{font-family:ui-monospace,Menlo,monospace;font-size:15px}
 & .ur-in:focus{box-shadow:inset 0 0 0 1.5px var(--ink)}
 & .ur-q{margin-top:10px;height:44px;font-size:15px}
+& .ur-ta{display:block;width:100%;min-height:120px;padding:14px 16px;border:0;border-radius:14px;background:var(--fill);font:16px/1.6 inherit;color:var(--ink);outline:0;resize:none;-webkit-appearance:none}
+& .ur-mbtns{display:flex;gap:10px;margin-top:14px}
+& .ur-mbtns .ur-btn{flex:1;height:46px;border-radius:23px}
 & .ur-sel{position:relative;display:flex;align-items:center;gap:10px;padding:13px 16px;border-radius:14px;background:var(--fill)}
 & .ur-sel div{flex:1;min-width:0}
 & .ur-sel b{display:block;font-size:17px;font-weight:500}
 & .ur-sel small{display:block;margin-top:2px;font:11px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.08em;color:var(--mut)}
 & .ur-sel svg{flex:0 0 18px;width:18px;height:18px;color:var(--mut)}
 & .ur-sel select{position:absolute;inset:0;width:100%;height:100%;opacity:0;font-size:16px}
+& .ur-seg{display:flex;padding:3px;border-radius:14px;background:var(--fill)}
+& .ur-seg button{flex:1;height:40px;border-radius:11px;font-size:15px;color:var(--mut)}
+& .ur-seg button.on{background:#fff;color:var(--ink);font-weight:500;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 & .ur-mini{display:flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:15px;background:var(--fill);font-size:12.5px;font-weight:600;letter-spacing:0}
 & .ur-mini[disabled]{opacity:.5}
 & .ur-mini svg{width:14px;height:14px}
@@ -925,7 +1392,6 @@
 & .ur-sheet{position:absolute;left:0;right:0;bottom:0;max-height:86%;display:flex;flex-direction:column;background:var(--bg);border-radius:20px 20px 0 0;padding-bottom:env(safe-area-inset-bottom)}
 & .ur-sh-hd{display:flex;align-items:center;justify-content:space-between;padding:12px 10px 0 22px;font-size:16px}
 & .ur-sh-bd{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 22px 26px}
-& .ur-sh-bd pre{margin:6px 0 0;padding:12px;border-radius:12px;background:var(--fill);font:11.5px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto;-webkit-user-select:text;user-select:text}
 & .ur-ok{margin:6px 0 0;color:var(--add)}
 & .ur-bad{margin:6px 0 0;color:var(--del);word-break:break-word}
 @media (prefers-reduced-motion:reduce){& .ur-sw,& .ur-sw::after{transition:none}}
@@ -948,7 +1414,7 @@
         var st = document.createElement("style");
         st.id = "ur-css"; st.textContent = CSS;
         document.head.appendChild(st);
-        S = { roche: roche, alive: true, view: "home", meta: {}, index: [], rec: null, limits: {}, scroll: {}, set: Object.assign({}, DEF), models: [], modelOpen: false, modelQ: "", checking: false, prog: "", err: "", aiBusy: false, aiLive: "" };
+        S = { roche: roche, alive: true, view: "home", meta: {}, index: [], ailog: [], notes: {}, rec: null, recLast: null, oldTexts: null, store: null, limits: {}, scroll: {}, set: mergeSet(null), models: [], modelOpen: false, modelQ: "", checking: false, prog: "", err: "", aiBusy: false, aiLive: "", openCall: null, callText: null };
         var root = document.createElement("div");
         root.className = "roche-plugin-update-radar";
         root.innerHTML = '<div class="ur-view"></div>';
@@ -959,9 +1425,13 @@
         root.addEventListener("change", onChange);
         render();
         var me = S;
-        try { var saved = await roche.storage.get("settings"); if (saved) me.set = Object.assign({}, DEF, saved); } catch (e) {}
-        try { me.meta = (await DB.get("meta")) || {}; me.index = (await DB.get("index")) || []; }
-        catch (e) { me.err = "本地数据库打不开：" + ((e && e.message) || e); }
+        try { var saved = await roche.storage.get("settings"); if (saved) me.set = mergeSet(saved); } catch (e) {}
+        try {
+          me.meta = (await DB.get("meta")) || {};
+          me.index = (await DB.get("index")) || [];
+          me.ailog = (await DB.get("ailog")) || [];
+          me.notes = (await DB.get("notes")) || {};
+        } catch (e) { me.err = "本地数据库打不开：" + ((e && e.message) || e); }
         if (!me.alive || S !== me) return;
         render();
         runCheck();
@@ -970,6 +1440,7 @@
         if (S) {
           S.alive = false;
           if (S.ctl) S.ctl.abort();
+          if (S.diagCtl) S.diagCtl.abort();
           if (S.saveT) { clearTimeout(S.saveT); try { S.roche.storage.set("settings", Object.assign({}, S.set)); } catch (e) {} }
         }
         var st = document.getElementById("ur-css");
